@@ -10,11 +10,6 @@ interface Volunteer {
     active: number;
 }
 
-interface AuthResult {
-    volunteer: Volunteer | null;
-    response?: Response;
-}
-
 const MAX_AUDIO_SIZE = 20 * 1024 * 1024;
 const PAGE_SIZE_MAX = 100;
 const LOCAL_ORIGIN = "http://localhost:5173";
@@ -50,46 +45,12 @@ function getCorsHeaders(request: Request, env: Env): Headers {
     return headers;
 }
 
-async function hashAccessKey(key: string): Promise<string> {
-    const bytes = new TextEncoder().encode(key);
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-
-    return Array.from(new Uint8Array(digest))
-        .map((byte) => byte.toString(16).padStart(2, "0"))
-        .join("");
-}
-
-async function authenticate(
-    request: Request,
-    env: Env,
-    cors: Headers,
-): Promise<AuthResult> {
-    const authorization = request.headers.get("Authorization") ?? "";
-    const match = authorization.match(/^Bearer ([A-Za-z0-9_-]{8,128})$/);
-
-    if (!match) {
-        return {
-            volunteer: null,
-            response: json({ error: "A valid volunteer access key is required." }, 401, cors),
-        };
-    }
-
-    const keyHash = await hashAccessKey(match[1]);
-
-    const volunteer = await env.DB.prepare(`
-    SELECT id, active
-    FROM volunteers
-    WHERE access_key_hash = ? AND active = 1
-  `).bind(keyHash).first<Volunteer>();
-
-    if (!volunteer) {
-        return {
-            volunteer: null,
-            response: json({ error: "Invalid or inactive volunteer key." }, 401, cors),
-        };
-    }
-
-    return { volunteer };
+async function findVolunteer(name: string, env: Env): Promise<Volunteer | null> {
+    return env.DB.prepare(`
+        SELECT id, active
+        FROM volunteers
+        WHERE name = ? COLLATE NOCASE AND active = 1
+    `).bind(name).first<Volunteer>();
 }
 
 function pagination(url: URL) {
@@ -123,70 +84,39 @@ export default {
                 return json({ status: "ok" }, 200, cors);
             }
 
-            // Exchange a volunteer's access key for their volunteer identity.
-            // The frontend must still send the key on subsequent requests.
-            if (
-                url.pathname === "/api/volunteer/access" &&
-                request.method === "POST"
-            ) {
-                let body: { key?: unknown };
+            const volunteerName = (url.searchParams.get("name") ?? "").trim();
+            if (!volunteerName) {
+                return json({ error: "A volunteer name is required in the URL." }, 400, cors);
+            }
 
-                try {
-                    body = await request.json() as { key?: unknown };
-                } catch {
-                    return json({ error: "A valid JSON body is required." }, 400, cors);
-                }
+            const volunteer = await findVolunteer(volunteerName, env);
+            if (!volunteer) {
+                return json({ error: "This volunteer link is invalid or inactive." }, 404, cors);
+            }
+            const volunteerId = volunteer.id;
 
-                if (
-                    typeof body.key !== "string" ||
-                    !/^[A-Za-z0-9_-]{8,128}$/.test(body.key)
-                ) {
-                    return json({ error: "Enter a valid access key." }, 400, cors);
-                }
-
-                const keyHash = await hashAccessKey(body.key);
-
-                const volunteer = await env.DB.prepare(`
-          SELECT id
-          FROM volunteers
-          WHERE access_key_hash = ? AND active = 1
-        `).bind(keyHash).first<{ id: string }>();
-
-                if (!volunteer) {
-                    return json({ error: "That access key is invalid or inactive." }, 401, cors);
-                }
-
+            if (url.pathname === "/api/volunteer" && request.method === "GET") {
                 const counts = await env.DB.prepare(`
-          SELECT
-            COUNT(*) AS assigned,
-            SUM(
-              CASE WHEN p.status IN ('submitted', 'published')
-              THEN 1 ELSE 0 END
-            ) AS completed
-          FROM volunteer_assignments a
-          LEFT JOIN sentence_progress p
-            ON p.sentence_id = a.sentence_id
-           AND p.volunteer_id = a.volunteer_id
-          WHERE a.volunteer_id = ?
-        `).bind(volunteer.id).first<{ assigned: number; completed: number | null }>();
+                    SELECT
+                        COUNT(*) AS assigned,
+                        SUM(CASE WHEN p.status IN ('submitted', 'published', 'needs_review')
+                            THEN 1 ELSE 0 END) AS completed
+                    FROM volunteer_assignments a
+                    LEFT JOIN sentence_progress p
+                        ON p.sentence_id = a.sentence_id
+                       AND p.volunteer_id = a.volunteer_id
+                    WHERE a.volunteer_id = ?
+                `).bind(volunteerId).first<{ assigned: number; completed: number | null }>();
 
                 return json({
-                    volunteerId: volunteer.id,
+                    volunteerId,
+                    volunteerName,
                     assigned: counts?.assigned ?? 0,
                     completed: counts?.completed ?? 0,
                 }, 200, cors);
             }
 
-            // Every route below this point requires a valid volunteer key.
-            const auth = await authenticate(request, env, cors);
-
-            if (!auth.volunteer) {
-                return auth.response!;
-            }
-
-            const volunteerId = auth.volunteer.id;
-
-            // Return only sentences assigned to the authenticated volunteer.
+            // Return only sentences assigned to this volunteer name.
             if (url.pathname === "/api/sentences" && request.method === "GET") {
                 const { page, pageSize, offset } = pagination(url);
 
@@ -221,7 +151,7 @@ export default {
           SELECT COUNT(*) AS total
           FROM sentence_progress
           WHERE volunteer_id = ?
-            AND status IN ('submitted', 'published')
+            AND status IN ('submitted', 'published', 'needs_review')
         `).bind(volunteerId).first<{ total: number }>();
 
                 return json({
@@ -233,7 +163,7 @@ export default {
                 }, 200, cors);
             }
 
-            // Save text and audio only for a sentence assigned to this volunteer.
+            // Save text and audio only for a sentence assigned to this volunteer name.
             if (url.pathname === "/api/submissions" && request.method === "POST") {
                 let form: FormData;
 

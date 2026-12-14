@@ -14,11 +14,12 @@ export interface SentenceResponse {
 }
 
 export async function fetchSentences(
+    volunteerName: string,
     page = 1,
     pageSize = 50
 ): Promise<SentenceResponse> {
     const response = await fetch(
-        `${API_URL}/api/sentences?page=${page}&pageSize=${pageSize}`
+        `${API_URL}/api/sentences?name=${encodeURIComponent(volunteerName)}&page=${page}&pageSize=${pageSize}`
     );
 
     if (!response.ok) {

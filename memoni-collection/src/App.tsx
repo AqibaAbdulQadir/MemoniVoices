@@ -10,7 +10,6 @@ import {
   FileAudio,
   Heart,
   ListChecks,
-  LogOut,
   Mic,
   Pause,
   Play,
@@ -56,52 +55,40 @@ type SentenceResponse = {
 type Filter = 'all' | 'pending' | 'completed'
 type Page = 'editor' | 'browser'
 
-async function verifyVolunteer(key: string) {
-  const response = await fetch(`${API_URL}/api/volunteer/access`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key }),
-  })
-
+async function verifyVolunteer(name: string) {
+  const response = await fetch(
+    `${API_URL}/api/volunteer?name=${encodeURIComponent(name)}`,
+  )
   const data = await response.json().catch(() => ({}))
-
   if (!response.ok) {
-    throw new Error(data.error || 'Invalid access key.')
+    throw new Error(data.error || 'This volunteer link is invalid.')
   }
-
   return data
 }
 
 async function fetchAssignedSentences(
-  key: string,
+  name: string,
   page: number,
 ): Promise<SentenceResponse> {
   const response = await fetch(
-    `${API_URL}/api/sentences?page=${page}&pageSize=${PAGE_SIZE}`,
-    {
-      headers: {
-        Authorization: `Bearer ${key}`,
-      },
-    },
+    `${API_URL}/api/sentences?name=${encodeURIComponent(name)}&page=${page}&pageSize=${PAGE_SIZE}`,
   )
-
   const data = await response.json().catch(() => ({}))
-
   if (!response.ok) {
     throw new Error(data.error || 'Could not load assigned sentences.')
   }
-
   if (!Array.isArray(data.sentences)) {
     throw new Error('Unexpected response from the server.')
   }
-
   return data as SentenceResponse
 }
+
 function isCompleted(item: ApiSentence) {
   return Boolean(
     item.submission_id ||
     item.status === 'submitted' ||
-    item.status === 'published',
+    item.status === 'published' ||
+    item.status === 'needs_review',
   )
 }
 
@@ -114,10 +101,10 @@ export default function App() {
   const [loadingSentences, setLoadingSentences] = useState(true)
   const [loadError, setLoadError] = useState('')
 
-  const [authenticated, setAuthenticated] = useState(false)
-  const [accessKey, setAccessKey] = useState('')
-  const [loginKey, setLoginKey] = useState('')
-  const [loginError, setLoginError] = useState('')
+  const [volunteerName] = useState(
+    () => new URLSearchParams(window.location.search).get('name')?.trim() ?? '',
+  )
+  const [volunteerReady, setVolunteerReady] = useState(false)
   const [saving, setSaving] = useState(false)
 
   const [index, setIndex] = useState(0)
@@ -158,13 +145,11 @@ export default function App() {
     return { loadedEntries, completedIds }
   }
 
-  async function loadVolunteerData(key: string) {
-    await verifyVolunteer(key)
-
-    const result = await fetchAssignedSentences(key, 1)
+  async function loadVolunteerData(name: string) {
+    await verifyVolunteer(name)
+    const result = await fetchAssignedSentences(name, 1)
     applySentencePage(result)
-
-    setAccessKey(key)
+    setVolunteerReady(true)
   }
   function applySentencePage(result: SentenceResponse) {
     const loadedSentences: Sentence[] = result.sentences.map(item => ({
@@ -220,7 +205,7 @@ export default function App() {
     setError('')
 
     try {
-      const result = await fetchAssignedSentences(accessKey, nextPage)
+      const result = await fetchAssignedSentences(volunteerName, nextPage)
 
       applySentencePage(result)
       setPage('browser')
@@ -234,46 +219,30 @@ export default function App() {
       setLoadingSentences(false)
     }
   }
-  // Restore the volunteer session.
+  // Load the workspace selected by the public ?name= URL parameter.
   useEffect(() => {
     let cancelled = false
 
     async function initialise() {
-      const storedKey = sessionStorage.getItem('memoni-access-key')
-
-      if (!storedKey) {
+      if (!volunteerName) {
+        setLoadError('This link is missing a volunteer name. Please use your assigned link.')
         setLoadingSentences(false)
         return
       }
 
       try {
-        await loadVolunteerData(storedKey)
-
-        if (!cancelled) {
-          setAuthenticated(true)
-        }
+        await loadVolunteerData(volunteerName)
       } catch (err) {
-        console.error('Session restoration failed:', err)
-
         if (!cancelled) {
-          setLoadError(
-            err instanceof Error
-              ? err.message
-              : 'Could not restore your session.',
-          )
+          setLoadError(err instanceof Error ? err.message : 'Could not load this volunteer workspace.')
         }
       } finally {
-        if (!cancelled) {
-          setLoadingSentences(false)
-        }
+        if (!cancelled) setLoadingSentences(false)
       }
     }
 
     void initialise()
-
-    return () => {
-      cancelled = true
-    }
+    return () => { cancelled = true }
   }, [])
 
   // Release microphone resources when the app unmounts.
@@ -286,66 +255,6 @@ export default function App() {
       }
     }
   }, [])
-
-  async function handleLogin(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-
-    setLoginError('')
-    setLoadError('')
-    setLoadingSentences(true)
-
-    try {
-      const key = loginKey.trim()
-
-      await loadVolunteerData(key)
-
-      sessionStorage.setItem('memoni-access-key', key)
-      setAuthenticated(true)
-      setPage('editor')
-    } catch (err) {
-      setLoginError(
-        err instanceof Error ? err.message : 'Login failed.',
-      )
-    } finally {
-      setLoadingSentences(false)
-    }
-  }
-
-  function handleLogout() {
-    if (recorder.current?.state === 'recording') {
-      recorder.current.stop()
-    }
-
-    stream.current?.getTracks().forEach(track => track.stop())
-    stream.current = null
-
-    Object.values(entries).forEach(entry => {
-      if (entry.audioUrl?.startsWith('blob:')) {
-        URL.revokeObjectURL(entry.audioUrl)
-      }
-    })
-
-    if (audioRef.current) {
-      audioRef.current.pause()
-    }
-
-    sessionStorage.removeItem('memoni-access-key')
-
-    setAuthenticated(false)
-    setAccessKey('')
-    setLoginKey('')
-    setLoginError('')
-    setSentences([])
-    setEntries({})
-    setCompleted([])
-    setIndex(0)
-    setPage('editor')
-    setError('')
-    setLoadError('')
-    setPlaying(false)
-    setRecording(false)
-  }
-  
 
   function updateEntryForSentence(
     sentenceId: number,
@@ -500,13 +409,10 @@ export default function App() {
         `sentence-${sentence.id}.${extension}`,
       )
 
-      const response = await fetch(`${API_URL}/api/submissions`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessKey}`,
-        },
-        body: formData,
-      })
+      const response = await fetch(
+        `${API_URL}/api/submissions?name=${encodeURIComponent(volunteerName)}`,
+        { method: 'POST', body: formData },
+      )
 
       const result = await response.json().catch(() => ({}))
 
@@ -578,14 +484,8 @@ export default function App() {
       }
 
       const response = await fetch(
-        `${API_URL}/api/submissions/${encodeURIComponent(sentence.submissionId)}`,
-        {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${accessKey}`,
-          },
-          body: formData,
-        },
+        `${API_URL}/api/submissions/${encodeURIComponent(sentence.submissionId)}?name=${encodeURIComponent(volunteerName)}`,
+        { method: 'PUT', body: formData },
       )
 
       const result = await response.json().catch(() => ({}))
@@ -647,7 +547,7 @@ export default function App() {
     setError('')
 
     try {
-      const result = await fetchAssignedSentences(accessKey, nextPage)
+      const result = await fetchAssignedSentences(volunteerName, nextPage)
 
       const loadedSentences: Sentence[] = result.sentences.map(item => ({
         id: item.id,
@@ -736,72 +636,16 @@ export default function App() {
     )
   }
 
-  // Login screen.
-  if (!authenticated) {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-[#f8f7f3] px-6 text-[#29251f]">
-        <form
-          onSubmit={handleLogin}
-          className="w-full max-w-md rounded-3xl border border-stone-200 bg-white p-7 shadow-sm"
-        >
-          <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#345b43] text-white">
-            <Volume2 size={24} />
-          </div>
-
-          <h1 className="text-2xl font-semibold">Memoni Voices</h1>
-          <p className="mt-2 text-sm leading-relaxed text-stone-500">
-            Enter your volunteer password to access your assigned sentences.
-          </p>
-
-          <label htmlFor="access-key" className="mt-6 block text-sm font-medium">
-            Volunteer password
-          </label>
-
-          <input
-            id="access-key"
-            type="password"
-            autoComplete="current-password"
-            value={loginKey}
-            onChange={event => setLoginKey(event.target.value)}
-            required
-            className="mt-2 w-full rounded-xl border border-stone-200 px-4 py-3 outline-none focus:border-[#477653] focus:ring-4 focus:ring-[#477653]/10"
-            placeholder="Enter your password"
-          />
-
-          {(loginError || loadError) && (
-            <p role="alert" className="mt-3 text-sm text-red-700">
-              {loginError || loadError}
-            </p>
-          )}
-
-          <button
-            type="submit"
-            disabled={!loginKey.trim()}
-            className="mt-5 w-full rounded-xl bg-[#345b43] px-5 py-3 font-semibold text-white hover:bg-[#284834] disabled:opacity-50"
-          >
-            Sign in
-          </button>
-        </form>
-      </main>
-    )
-  }
-
   // Authenticated but no assignments or loading error.
-  if (loadError || sentences.length === 0) {
+  if (loadError || !volunteerReady || sentences.length === 0) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#f8f7f3] px-6 text-[#29251f]">
         <div className="max-w-md rounded-3xl border border-stone-200 bg-white p-7 text-center shadow-sm">
           <Volume2 size={28} className="mx-auto mb-4 text-[#345b43]" />
           <h1 className="text-xl font-semibold">Memoni Voices</h1>
           <p className="mt-3 text-sm text-stone-600">
-            {loadError || 'No sentences were assigned to this account.'}
+            {loadError || 'No sentences are currently assigned to this volunteer.'}
           </p>
-          <button
-            onClick={handleLogout}
-            className="mt-5 rounded-xl bg-[#345b43] px-5 py-3 text-sm font-semibold text-white"
-          >
-            Back to login
-          </button>
         </div>
       </main>
     )
@@ -829,13 +673,9 @@ export default function App() {
           </span>
         </button>
 
-        <button
-          onClick={handleLogout}
-          className="flex items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50"
-        >
-          <LogOut size={16} />
-          <span className="hidden sm:inline">Log out</span>
-        </button>
+        <span className="rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm font-medium text-stone-700">
+          {volunteerName}
+        </span>
       </header>
 
       <section className="mx-auto max-w-3xl">
